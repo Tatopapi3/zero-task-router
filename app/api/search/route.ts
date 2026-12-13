@@ -1,6 +1,7 @@
-import { execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 import os from 'os'
 import { NextRequest, NextResponse } from 'next/server'
+import { clientIp, rateLimit } from '@/lib/security'
 
 const ZERO_BIN = `${os.homedir()}/.zero/bin`
 
@@ -120,12 +121,15 @@ function smartSearch(query: string) {
 }
 
 export async function POST(req: NextRequest) {
-  const { query } = await req.json()
+  const limited = rateLimit(`search:${clientIp(req)}`, 60, 10 * 60_000)
+  if (!limited.ok) return NextResponse.json({ ok: false, error: 'Too many requests. Please wait a moment.' }, { status: 429, headers: { 'Retry-After': String(limited.retryAfterSec) } })
+  const body = await req.json().catch(() => null)
+  const query = typeof body?.query === 'string' ? body.query.trim() : ''
+  if (!query || query.length > 300) return NextResponse.json({ ok: false, error: 'A query of up to 300 characters is required' }, { status: 400 })
 
   // 1. Try Zero CLI (local dev)
   try {
-    const safe = (query as string).replace(/"/g, '\\"')
-    const raw = execSync(`zero search "${safe}"`, {
+    const raw = execFileSync('zero', ['search', query], {
       env: { ...process.env, PATH: `${ZERO_BIN}:${process.env.PATH}` },
       timeout: 15000, encoding: 'utf8',
     })
