@@ -1,6 +1,7 @@
-import { execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 import os from 'os'
 import { NextResponse } from 'next/server'
+import { clientIp, rateLimit } from '@/lib/security'
 
 const ZERO_BIN = `${os.homedir()}/.zero/bin`
 
@@ -22,10 +23,12 @@ async function getBalanceOnChain(): Promise<number> {
   return parseInt(result, 16) / 1_000_000  // USDC has 6 decimals
 }
 
-export async function GET() {
+export async function GET(req: Request) {
+  const limited = rateLimit(`balance:${clientIp(req)}`, 60, 10 * 60_000)
+  if (!limited.ok) return NextResponse.json({ ok: false, error: 'Too many requests. Please wait a moment.' }, { status: 429, headers: { 'Retry-After': String(limited.retryAfterSec) } })
   // 1. Try CLI (local dev)
   try {
-    const output = execSync('zero wallet balance', {
+    const output = execFileSync('zero', ['wallet', 'balance'], {
       env: { ...process.env, PATH: `${ZERO_BIN}:${process.env.PATH}` },
       timeout: 8000, encoding: 'utf8',
     }).trim()

@@ -1,7 +1,8 @@
-import { execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 import os from 'os'
 import { NextRequest, NextResponse } from 'next/server'
 import { ALL_CAPS } from '../search/route'
+import { clientIp, parseIdentifier, rateLimit } from '@/lib/security'
 
 const ZERO_BIN = `${os.homedir()}/.zero/bin`
 
@@ -17,7 +18,12 @@ function parseGetOutput(raw: string) {
 }
 
 export async function POST(req: NextRequest) {
-  const { identifier, endpoint } = await req.json()
+  const limited = rateLimit(`get:${clientIp(req)}`, 60, 10 * 60_000)
+  if (!limited.ok) return NextResponse.json({ ok: false, error: 'Too many requests. Please wait a moment.' }, { status: 429, headers: { 'Retry-After': String(limited.retryAfterSec) } })
+  const body = await req.json().catch(() => null)
+  const identifier = parseIdentifier(body?.identifier)
+  const endpoint = typeof body?.endpoint === 'string' ? body.endpoint : undefined
+  if (!identifier) return NextResponse.json({ ok: false, error: 'Invalid identifier' }, { status: 400 })
 
   // If the frontend already has the endpoint (from search result), use it directly
   if (endpoint) {
@@ -30,7 +36,7 @@ export async function POST(req: NextRequest) {
 
   // 1. Try Zero CLI
   try {
-    const output = execSync(`zero get ${identifier} --formatted`, {
+    const output = execFileSync('zero', ['get', identifier, '--formatted'], {
       env: { ...process.env, PATH: `${ZERO_BIN}:${process.env.PATH}` },
       timeout: 15000, encoding: 'utf8',
     })

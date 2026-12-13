@@ -1,13 +1,16 @@
-import { execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 import os from 'os'
 import { NextRequest, NextResponse } from 'next/server'
 import { createWalletClient, http } from 'viem'
 import { base } from 'viem/chains'
 import { privateKeyToAccount } from 'viem/accounts'
 import { createPaymentHeader } from 'x402/client'
+import { ALL_CAPS } from '../search/route'
+import { assertPayable, clientIp, parseMaxPay, parsePublicHttpsUrl, rateLimit } from '@/lib/security'
 
 const ZERO_BIN    = `${os.homedir()}/.zero/bin`
-const PRIVATE_KEY = (process.env.ZERO_PRIVATE_KEY ?? '0xa79bd8febcdbbb8c75a9e9ec0620ca5e5987b11a9bc0cc0305cc56c621f3415e') as `0x${string}`
+// No fallback key, ever: a key in source is a key on GitHub. Without the env var the direct-payment path is simply off.
+const PRIVATE_KEY = process.env.ZERO_PRIVATE_KEY as `0x${string}` | undefined
 const X402_VER    = 2
 
 /* ── EIP-155 chain ID → x402 network name ────────────────────── */
@@ -51,12 +54,13 @@ function parsePaymentHeader(raw: string) {
 
 /* ── viem wallet client ───────────────────────────────────────── */
 function makeWalletClient() {
+  if (!PRIVATE_KEY) throw new Error('Direct payments are not configured on this server')
   const account = privateKeyToAccount(PRIVATE_KEY)
   return createWalletClient({ account, chain: base, transport: http('https://mainnet.base.org') })
 }
 
 /* ── x402 fetch: handles 402 automatically ───────────────────── */
-async function x402Fetch(url: string, init: RequestInit = {}): Promise<Response> {
+async function x402Fetch(url: string, init: RequestInit = {}, maxPay: number): Promise<Response> {
   const res1 = await fetch(url, init)
   if (res1.status !== 402) return res1
 
@@ -88,19 +92,21 @@ async function x402Fetch(url: string, init: RequestInit = {}): Promise<Response>
       }
     } catch {}
     if (!requirements) throw new Error('No payment requirements in 402 response')
-    return retryWithPayment(url, init, requirements)
+    return retryWithPayment(url, init, requirements, maxPay)
   }
 
   const requirements = parsePaymentHeader(headerVal)
   if (!requirements) throw new Error('Could not parse payment-required header')
-  return retryWithPayment(url, init, requirements)
+  return retryWithPayment(url, init, requirements, maxPay)
 }
 
 async function retryWithPayment(
   url: string,
   init: RequestInit,
-  requirements: ReturnType<typeof parsePaymentHeader> & object
+  requirements: ReturnType<typeof parsePaymentHeader> & object,
+  maxPay: number
 ): Promise<Response> {
+  assertPayable(requirements, maxPay)
   const client    = makeWalletClient()
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const payHeader = await createPaymentHeader(client as any, X402_VER, requirements as any)
@@ -111,15 +117,26 @@ async function retryWithPayment(
 }
 
 export async function POST(req: NextRequest) {
-  const { url, data, maxPay = 0.10 } = await req.json()
+  const limited = rateLimit(`run:${clientIp(req)}`, 10, 10 * 60_000)
+  if (!limited.ok) return NextResponse.json({ ok: false, error: 'Too many requests. Please wait a moment.' }, { status: 429, headers: { 'Retry-After': String(limited.retryAfterSec) } })
+
+  const body = await req.json().catch(() => null)
+  const parsedUrl = parsePublicHttpsUrl(body?.url)
+  const maxPay = parseMaxPay(body?.maxPay)
+  const data = body?.data
+  if (!parsedUrl) return NextResponse.json({ ok: false, error: 'A public https URL is required' }, { status: 400 })
+  if (maxPay === null) return NextResponse.json({ ok: false, error: 'Invalid maxPay' }, { status: 400 })
+  if (data !== undefined && (typeof data !== 'object' || data === null || JSON.stringify(data).length > 5000)) {
+    return NextResponse.json({ ok: false, error: 'Invalid data' }, { status: 400 })
+  }
+  const url = parsedUrl.toString()
 
   // ── 1. Try Zero CLI (works locally) ──────────────────────────
+  // execFileSync with an argument array: nothing here is ever parsed by a shell.
   try {
-    let cmd = `zero fetch "${url}" --max-pay ${maxPay}`
-    if (data && Object.keys(data).length > 0) {
-      cmd += ` -d '${JSON.stringify(data).replace(/'/g, "'\\''")}'`
-    }
-    const raw = execSync(cmd, {
+    const args = ['fetch', url, '--max-pay', String(maxPay)]
+    if (data && Object.keys(data).length > 0) args.push('-d', JSON.stringify(data))
+    const raw = execFileSync('zero', args, {
       env: { ...process.env, PATH: `${ZERO_BIN}:${process.env.PATH}` },
       timeout: 60000, encoding: 'utf8',
     })
@@ -133,7 +150,9 @@ export async function POST(req: NextRequest) {
   } catch {}
 
   // ── 2. x402 direct HTTP payment (Vercel) ─────────────────────
-  if (!url) return NextResponse.json({ ok: false, error: 'No URL provided' }, { status: 400 })
+  // The hosted app only pays endpoints it already lists, never an arbitrary URL.
+  const known = ALL_CAPS.some((c) => new URL(c.endpoint).origin + new URL(c.endpoint).pathname === parsedUrl.origin + parsedUrl.pathname)
+  if (!known) return NextResponse.json({ ok: false, error: 'This endpoint is not on the supported list' }, { status: 403 })
 
   try {
     const hasBody = data && Object.keys(data).length > 0
@@ -144,7 +163,7 @@ export async function POST(req: NextRequest) {
       ...(hasBody && { body: JSON.stringify(data) }),
     }
 
-    const res  = await x402Fetch(url, init)
+    const res  = await x402Fetch(url, init, maxPay)
     const text = await res.text()
 
     let result: unknown
@@ -152,7 +171,7 @@ export async function POST(req: NextRequest) {
     catch { result = { text } }
 
     if (!res.ok) {
-      return NextResponse.json({ ok: false, error: `HTTP ${res.status}`, detail: text }, { status: 500 })
+      return NextResponse.json({ ok: false, error: `HTTP ${res.status}` }, { status: 502 })
     }
     return NextResponse.json({ ok: true, result, runId: null })
   } catch (err: unknown) {
